@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from pathlib import Path
 SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "download.py"
 SPEC = importlib.util.spec_from_file_location("video_download", SCRIPT_PATH)
 VIDEO_DOWNLOAD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = VIDEO_DOWNLOAD
 SPEC.loader.exec_module(VIDEO_DOWNLOAD)
 
 

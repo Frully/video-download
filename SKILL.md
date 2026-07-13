@@ -23,6 +23,28 @@ description: Canonical social-video download skill for all supported platforms a
 cd <your-skill-root>/video-download
 ```
 
+### 步骤 0：准备并检查环境
+
+如果 `.venv/bin/python` 不存在，或下载命令以退出码 `3` 报告依赖缺失，运行一次幂等安装：
+
+```bash
+python3 ./scripts/setup.py all
+```
+
+- 自动创建项目内 `.venv`、安装锁定的 Python 依赖，并安装与 Playwright 版本匹配的 Chromium。
+- 不自动调用 Homebrew、APT、winget 等系统包管理器。缺少 FFmpeg/ffprobe 时，停止并向用户展示脚本给出的系统安装命令。
+- 不要用名为 `ffmpeg` 的 Python 包替代 FFmpeg 可执行文件。
+- Windows 使用 `.venv\\Scripts\\python.exe` 代替下文的 `.venv/bin/python`。
+
+需要独立诊断时运行：
+
+```bash
+.venv/bin/python ./scripts/download.py doctor all
+.venv/bin/python ./scripts/download.py doctor bilibili  # 也可按平台检查
+```
+
+`doctor` 只读检查，不修改环境。实际下载和登录命令也会自动执行平台按需预检，缺少必需依赖时在任何网络下载之前退出。
+
 ### 步骤 1：检查登录状态（B站必须）
 
 ```bash
@@ -69,14 +91,14 @@ cd <your-skill-root>/video-download
 | 小红书 | `xiaohongshu.com/discovery/item/xxx`、`explore/xxx`、`xhslink.com/xxx` | Playwright | 否 | 抓网络请求 |
 | B站 | `bilibili.com/video/BVxxx`、`b23.tv/xxx` 短链 | Playwright | 推荐 | 解析 `__playinfo__`，需要 ffmpeg |
 | TikTok | `tiktok.com/@user/video/xxx`、`vm.tiktok.com/xxx` | CDP→tikwm→yt-dlp | 推荐 | 优先真实浏览器 CDP；app-only/shop 场景自动尝试 tikwm 兜底 |
-| YouTube | `youtube.com/watch?v=xxx`、`youtu.be/xxx` | yt-dlp | 否 | |
+| YouTube | `youtube.com/watch?v=xxx`、`youtu.be/xxx` | yt-dlp | 否 | 完整支持建议安装 Deno/Node.js 等 JS runtime |
 | Twitter/X | `x.com/xxx/status/xxx`、`twitter.com/...` | yt-dlp | 否 | |
 | Instagram | `instagram.com/reel/xxx`、`instagram.com/p/xxx` | yt-dlp | 否 | 私密内容需登录 |
 | 其他 | 任意视频链接 | yt-dlp | 视站点 | 支持 1700+ 站点 |
 
 - 输出文件名可选，默认从视频标题生成
 - 文件保存到 `~/Downloads/`
-- 依赖：`playwright`（抖音/小红书/B站）、`yt-dlp`（其他站点）、`ffmpeg`
+- 依赖：Python 3.10+、`playwright`/Chromium、`yt-dlp[default]`、FFmpeg/ffprobe；脚本按平台只检查必要项。
 
 ## TikTok 专项说明（CDP 优先）
 
@@ -147,12 +169,13 @@ Cookie 保存在 `~/.config/video-download/<平台>_cookies.json`，自动检测
 
 ## 依赖安装
 
+优先使用统一安装入口，不要逐条猜测或静默安装：
+
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m playwright install chromium
-brew install ffmpeg   # B站及抖音分离音视频合并需要
+python3 ./scripts/setup.py all
 ```
+
+该命令只自动处理项目本地依赖。若系统依赖缺失，按 `doctor` 输出操作；例如 macOS 使用 `brew install ffmpeg`，Debian/Ubuntu 使用 `sudo apt install ffmpeg`。Linux 缺少 Chromium 系统库时，按提示运行 `.venv/bin/python -m playwright install --with-deps chromium`。
 
 ## 故障排除
 
@@ -161,11 +184,13 @@ brew install ffmpeg   # B站及抖音分离音视频合并需要
 | SSL 证书错误 | 检查系统 CA 证书或 Python 证书配置；不要关闭 TLS 证书验证 |
 | 未捕获到视频地址 | 增加等待时间，或内容需要登录/是图文非视频 |
 | curl/下载 403 | 检查 Referer 头是否匹配平台域名 |
-| B站 ffmpeg 不存在 | `brew install ffmpeg` |
+| FFmpeg/ffprobe 不存在 | 运行 `doctor <平台>`，再执行其针对当前系统给出的安装命令 |
+| Playwright 或 Chromium 不可用 | 运行 `python3 ./scripts/setup.py <平台>`；Linux 系统库缺失时使用 `playwright install --with-deps chromium` |
 | B站画质低 | 执行 `login bilibili` 登录后重新下载 |
 | CDN 地址过期 | 重新运行，URL 有几小时时效 |
 | cookie 过期 | 重新执行 login 命令 |
-| yt-dlp 未安装 | `.venv/bin/python -m pip install -r requirements.txt` |
+| yt-dlp 或 yt-dlp-ejs 未安装 | 运行 `python3 ./scripts/setup.py generic` |
+| YouTube 提示缺少 JS runtime | 安装 Deno（推荐）或 Node.js，然后重新运行 `doctor generic` |
 
 ## 维护验证
 
@@ -173,5 +198,6 @@ brew install ffmpeg   # B站及抖音分离音视频合并需要
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python -m py_compile scripts/download.py
+.venv/bin/python -m py_compile scripts/download.py scripts/setup.py
+.venv/bin/python ./scripts/download.py doctor all
 ```

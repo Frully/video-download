@@ -7,5 +7,6 @@ License. The original copyright and license notice are preserved in LICENSE.
 Local modifications include:
 - normal TLS certificate verification;
 - an isolated Python environment and consistent yt-dlp invocation;
+- platform-aware dependency diagnostics and an idempotent local setup workflow;
 - Douyin separated video/audio track detection and FFmpeg remuxing;
-- regression tests for Douyin CDN media classification.
+- regression tests for media classification and dependency handling.

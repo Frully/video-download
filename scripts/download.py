@@ -16,15 +16,343 @@ import sys
 import re
 import os
 import json
+import importlib.metadata
+import importlib.util
+import platform as platform_module
 import subprocess
 import urllib.request
 import urllib.parse
 import shutil
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 
 UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 COOKIE_DIR = os.path.expanduser('~/.config/video-download')
+SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MIN_PYTHON = (3, 10)
+DEPENDENCY_ERROR_EXIT_CODE = 3
+
+
+# ── 运行环境检查 ──────────────────────────────────────────
+
+def get_ytdlp_command():
+    """返回可用的 yt-dlp 命令前缀，优先复用当前 Python 环境。"""
+    try:
+        subprocess.run(
+            [sys.executable, '-m', 'yt_dlp', '--version'],
+            capture_output=True, check=True, timeout=10,
+        )
+        return [sys.executable, '-m', 'yt_dlp']
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        executable = shutil.which('yt-dlp')
+        return [executable] if executable else None
+
+
+@dataclass(frozen=True)
+class DependencyStatus:
+    """单项运行依赖的检查结果。"""
+
+    key: str
+    name: str
+    available: bool
+    detail: str
+    install_hint: str
+    required: bool = True
+
+
+DEPENDENCIES_BY_SCOPE = {
+    'douyin': ('playwright', 'chromium', 'ffmpeg'),
+    'xiaohongshu': ('playwright', 'chromium'),
+    'bilibili': ('playwright', 'chromium', 'ffmpeg'),
+    # TikTok CDP 只连接现有浏览器，不需要 Playwright 自带 Chromium。
+    'tiktok': ('playwright', 'ffprobe'),
+    'generic': ('yt-dlp', 'ffmpeg', 'ffprobe', 'yt-dlp-ejs', 'js-runtime'),
+    'login': ('playwright', 'chromium'),
+}
+VALID_DEPENDENCY_SCOPES = (*DEPENDENCIES_BY_SCOPE.keys(), 'all')
+
+
+def _setup_hint():
+    return f"{sys.executable} {os.path.join(SKILL_ROOT, 'scripts', 'setup.py')}"
+
+
+def _ffmpeg_install_hint():
+    system = platform_module.system()
+    if system == 'Darwin':
+        return 'brew install ffmpeg'
+    if system == 'Windows':
+        return 'winget install --id Gyan.FFmpeg'
+    return '使用系统包管理器安装 ffmpeg（例如 sudo apt install ffmpeg）'
+
+
+def _chromium_install_hint():
+    command = f'{sys.executable} -m playwright install chromium'
+    if platform_module.system() == 'Linux':
+        command = f'{sys.executable} -m playwright install --with-deps chromium'
+    return command
+
+
+def _distribution_version(distribution):
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _check_python():
+    version = platform_module.python_version()
+    available = sys.version_info >= MIN_PYTHON
+    return DependencyStatus(
+        key='python',
+        name='Python',
+        available=available,
+        detail=f'{version}（需要 >= {MIN_PYTHON[0]}.{MIN_PYTHON[1]}）',
+        install_hint='安装 Python 3.10 或更高版本，并重新运行 setup.py',
+    )
+
+
+def _check_playwright():
+    version = _distribution_version('playwright')
+    available = version is not None and importlib.util.find_spec('playwright') is not None
+    return DependencyStatus(
+        key='playwright',
+        name='Playwright',
+        available=available,
+        detail=f'Python 包 {version}' if available else '当前 Python 环境中未安装',
+        install_hint=_setup_hint(),
+    )
+
+
+def _check_chromium():
+    custom_path = os.getenv('VIDEO_DOWNLOAD_CHROME_PATH')
+    if custom_path and not (
+            os.path.isfile(custom_path) and os.access(custom_path, os.X_OK)):
+        return DependencyStatus(
+            key='chromium',
+            name='Playwright Chromium',
+            available=False,
+            detail=f'自定义浏览器不可执行: {custom_path}',
+            install_hint='修正 VIDEO_DOWNLOAD_CHROME_PATH，或运行 ' + _setup_hint(),
+        )
+
+    if importlib.util.find_spec('playwright') is None:
+        return DependencyStatus(
+            key='chromium',
+            name='Playwright Chromium',
+            available=False,
+            detail='Playwright Python 包尚未安装',
+            install_hint=_setup_hint(),
+        )
+
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            executable = custom_path or playwright.chromium.executable_path
+            if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
+                raise FileNotFoundError(f'期望路径不存在: {executable}')
+            browser = playwright.chromium.launch(**browser_launch_kwargs(True))
+            browser.close()
+        available = True
+        detail = f'已成功启动: {executable}'
+    except Exception as exc:
+        available = False
+        detail = f'检查失败: {exc}'
+
+    return DependencyStatus(
+        key='chromium',
+        name='Playwright Chromium',
+        available=available,
+        detail=detail,
+        install_hint=_chromium_install_hint(),
+    )
+
+
+def _check_executable(key, name):
+    executable = shutil.which(key)
+    hint = _ffmpeg_install_hint()
+    if executable:
+        try:
+            result = subprocess.run(
+                [executable, '-version'], capture_output=True, text=True,
+                timeout=10,
+            )
+            available = result.returncode == 0
+            first_line = (result.stdout or result.stderr or '').strip().splitlines()
+            detail = first_line[0] if first_line else executable
+            if not available:
+                detail = f'{executable} 无法正常运行（exit {result.returncode}）'
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            available = False
+            detail = f'{executable} 无法正常运行: {exc}'
+    else:
+        available = False
+        detail = 'PATH 中未找到可执行文件'
+    return DependencyStatus(
+        key=key,
+        name=name,
+        available=available,
+        detail=detail,
+        install_hint=hint,
+    )
+
+
+def _check_ytdlp():
+    command = get_ytdlp_command()
+    available = False
+    if command:
+        try:
+            result = subprocess.run(
+                command + ['--version'], capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            version = (result.stdout or result.stderr).strip().splitlines()[0]
+            available = True
+            detail = f"{version}（{' '.join(command)}）"
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, IndexError) as exc:
+            detail = f"命令无法正常运行（{' '.join(command)}）: {exc}"
+    else:
+        detail = '当前 Python 环境和 PATH 中均未找到'
+    return DependencyStatus(
+        key='yt-dlp',
+        name='yt-dlp',
+        available=available,
+        detail=detail,
+        install_hint=_setup_hint(),
+    )
+
+
+def _check_ytdlp_ejs():
+    version = _distribution_version('yt-dlp-ejs')
+    return DependencyStatus(
+        key='yt-dlp-ejs',
+        name='yt-dlp-ejs',
+        available=version is not None,
+        detail=f'Python 包 {version}' if version else '未安装；YouTube 完整支持会受限',
+        install_hint=_setup_hint(),
+        required=False,
+    )
+
+
+def _check_js_runtime():
+    for command in ('deno', 'node', 'bun', 'qjs'):
+        executable = shutil.which(command)
+        if executable:
+            return DependencyStatus(
+                key='js-runtime',
+                name='JavaScript runtime',
+                available=True,
+                detail=f'{command}: {executable}',
+                install_hint='',
+                required=False,
+            )
+    return DependencyStatus(
+        key='js-runtime',
+        name='JavaScript runtime',
+        available=False,
+        detail='未找到 Deno/Node.js/Bun/QuickJS；YouTube 完整支持会受限',
+        install_hint='安装 Deno（推荐）: https://docs.deno.com/runtime/getting_started/installation/',
+        required=False,
+    )
+
+
+def _dependency_keys_for_scope(scope):
+    if scope not in VALID_DEPENDENCY_SCOPES:
+        raise ValueError(f"不支持的检查范围: {scope}")
+    if scope == 'all':
+        keys = []
+        for values in DEPENDENCIES_BY_SCOPE.values():
+            for key in values:
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    keys = list(DEPENDENCIES_BY_SCOPE[scope])
+    if (scope == 'tiktok'
+            and os.getenv('VIDEO_DOWNLOAD_TIKTOK_ALLOW_YTDLP_FALLBACK', '').strip() == '1'):
+        for key in ('yt-dlp', 'ffmpeg'):
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
+def check_dependencies(scope='all'):
+    """检查指定下载范围需要的依赖，不修改环境。"""
+    checks = {'python': _check_python()}
+    factories = {
+        'playwright': _check_playwright,
+        'chromium': _check_chromium,
+        'ffmpeg': lambda: _check_executable('ffmpeg', 'FFmpeg'),
+        'ffprobe': lambda: _check_executable('ffprobe', 'ffprobe'),
+        'yt-dlp': _check_ytdlp,
+        'yt-dlp-ejs': _check_ytdlp_ejs,
+        'js-runtime': _check_js_runtime,
+    }
+    for key in _dependency_keys_for_scope(scope):
+        checks[key] = factories[key]()
+    return list(checks.values())
+
+
+def print_dependency_report(scope='all', include_available=True):
+    """打印依赖报告，返回必需依赖是否全部可用。"""
+    statuses = check_dependencies(scope)
+    print(f'依赖检查范围: {scope}')
+    for status in statuses:
+        if not include_available and status.available:
+            continue
+        if status.available:
+            marker = 'OK'
+        elif status.required:
+            marker = 'MISSING'
+        else:
+            marker = 'WARN'
+        print(f'[{marker}] {status.name}: {status.detail}')
+        if not status.available and status.install_hint:
+            print(f'       修复: {status.install_hint}')
+
+    missing = [status for status in statuses if status.required and not status.available]
+    warnings = [status for status in statuses if not status.required and not status.available]
+    if missing:
+        print(f'DEPENDENCIES_MISSING:{scope}')
+        return False
+    if warnings:
+        print(f'DEPENDENCIES_READY_WITH_WARNINGS:{scope}')
+    else:
+        print(f'DEPENDENCIES_READY:{scope}')
+    return True
+
+
+def ensure_dependencies(scope):
+    """下载前快速失败，并给出可执行的修复步骤。"""
+    statuses = check_dependencies(scope)
+    missing = [status for status in statuses if status.required and not status.available]
+    warnings = [status for status in statuses if not status.required and not status.available]
+    for status in warnings:
+        print(f'依赖提醒: {status.name}: {status.detail}', file=sys.stderr)
+        if status.install_hint:
+            print(f'  可选修复: {status.install_hint}', file=sys.stderr)
+    if not missing:
+        return True
+
+    print(f'错误: {scope} 下载所需依赖不完整。', file=sys.stderr)
+    for status in missing:
+        print(f'- {status.name}: {status.detail}', file=sys.stderr)
+        print(f'  修复: {status.install_hint}', file=sys.stderr)
+    print(
+        f'诊断: {sys.executable} {os.path.abspath(__file__)} doctor {scope}',
+        file=sys.stderr,
+    )
+    return False
+
+
+def browser_launch_kwargs(headless):
+    """构造一致的 Playwright 启动参数，并支持自定义 Chromium。"""
+    kwargs = {'headless': headless}
+    chrome_path = os.getenv('VIDEO_DOWNLOAD_CHROME_PATH')
+    if chrome_path:
+        kwargs['executable_path'] = chrome_path
+    return kwargs
 
 # ── Cookie 管理 ─────────────────────────────────────────
 
@@ -127,12 +455,7 @@ def do_login(platform, signal_file=None):
     print()
 
     with sync_playwright() as p:
-        launch_kwargs = {'headless': False}
-        # Prefer environment override, otherwise let Playwright pick the local browser.
-        chrome_path = os.getenv('VIDEO_DOWNLOAD_CHROME_PATH')
-        if chrome_path:
-            launch_kwargs['executable_path'] = chrome_path
-        browser = p.chromium.launch(**launch_kwargs)  # 可见浏览器
+        browser = p.chromium.launch(**browser_launch_kwargs(False))  # 可见浏览器
         context = browser.new_context(user_agent=UA, viewport={'width': 1280, 'height': 800})
         page = context.new_page()
         page.goto(url, wait_until='domcontentloaded', timeout=60000)
@@ -310,7 +633,7 @@ def launch_browser_and_capture(page_url, video_filter_fn, wait_s=10, extra_wait_
     cookies = load_cookies(platform) if platform else None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(**browser_launch_kwargs(True))
         context = browser.new_context(user_agent=UA, viewport={'width': 1280, 'height': 720})
         if cookies:
             context.add_cookies(cookies)
@@ -353,7 +676,7 @@ def launch_browser_and_capture_tracks(page_url, classifier_fn, wait_s=10,
     cookies = load_cookies(platform) if platform else None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(**browser_launch_kwargs(True))
         context = browser.new_context(
             user_agent=UA, viewport={'width': 1280, 'height': 720})
         if cookies:
@@ -393,7 +716,7 @@ def launch_browser_and_eval(page_url, js_code, wait_s=5, platform=None):
     cookies = load_cookies(platform) if platform else None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(**browser_launch_kwargs(True))
         context = browser.new_context(user_agent=UA, viewport={'width': 1280, 'height': 720})
         if cookies:
             context.add_cookies(cookies)
@@ -1030,16 +1353,6 @@ def download_tiktok(url, output_name=None):
 
 # ── yt-dlp 通用下载（YouTube / Twitter / Instagram 等） ──
 
-def get_ytdlp_command():
-    """返回可用的 yt-dlp 命令前缀，优先复用当前 Python 环境。"""
-    if shutil.which('yt-dlp'):
-        return ['yt-dlp']
-    try:
-        subprocess.run([sys.executable, '-m', 'yt_dlp', '--version'], capture_output=True, check=True)
-        return [sys.executable, '-m', 'yt_dlp']
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-
 def extract_url(text):
     """从分享文本中提取 URL"""
     m = re.search(r'https?://[^\s"\'<>\]]+', text)
@@ -1092,12 +1405,23 @@ def main():
         print("  python3 download.py <分享链接或文本> [输出文件名]  # 下载视频")
         print("  python3 download.py login <平台> [--signal-file F] # 登录保存cookie")
         print("  python3 download.py check-login <平台>             # 检查登录状态")
+        print("  python3 download.py doctor [平台|all]              # 检查运行依赖")
         print()
         print("支持平台: 抖音 / 小红书 / B站 (Playwright)")
         print("         TikTok (CDP 优先，失败回退 yt-dlp)")
         print("         YouTube / Twitter / Instagram 等 (yt-dlp)")
         print("登录平台: bilibili / douyin / xiaohongshu")
         sys.exit(1)
+
+    # doctor 只诊断，不修改 Python 或系统环境。
+    if sys.argv[1] == 'doctor':
+        scope = sys.argv[2] if len(sys.argv) >= 3 else 'all'
+        if scope not in VALID_DEPENDENCY_SCOPES:
+            print(f"错误: 不支持的检查范围 '{scope}'")
+            print(f"支持: {', '.join(VALID_DEPENDENCY_SCOPES)}")
+            sys.exit(1)
+        ready = print_dependency_report(scope)
+        sys.exit(0 if ready else DEPENDENCY_ERROR_EXIT_CODE)
 
     # check-login 子命令: 退出码 0=已登录, 2=需要登录
     if sys.argv[1] == 'check-login':
@@ -1124,6 +1448,8 @@ def main():
             idx = sys.argv.index('--signal-file')
             if idx + 1 < len(sys.argv):
                 signal_file = sys.argv[idx + 1]
+        if not ensure_dependencies('login'):
+            sys.exit(DEPENDENCY_ERROR_EXIT_CODE)
         do_login(platform, signal_file=signal_file)
         return
 
@@ -1131,6 +1457,10 @@ def main():
     output_name = sys.argv[2] if len(sys.argv) > 2 else None
 
     platform, url = detect_platform(share_text)
+
+    dependency_scope = platform or 'generic'
+    if not ensure_dependencies(dependency_scope):
+        sys.exit(DEPENDENCY_ERROR_EXIT_CODE)
 
     if platform == 'douyin':
         download_douyin(url, output_name)
