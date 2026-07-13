@@ -1,0 +1,11 @@
+This project is based on the video-download skill from:
+https://github.com/csfuwwc/md-skills/tree/main/skills/video-download
+
+Original project copyright (c) 2026 liyanpeng and licensed under the MIT
+License. The original copyright and license notice are preserved in LICENSE.
+
+Local modifications include:
+- normal TLS certificate verification;
+- an isolated Python environment and consistent yt-dlp invocation;
+- Douyin separated video/audio track detection and FFmpeg remuxing;
+- regression tests for Douyin CDN media classification.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Download"
+  short_description: "Download videos from Douyin and major social platforms"
+  default_prompt: "Use $video-download to download this social-video link and verify the resulting media file."

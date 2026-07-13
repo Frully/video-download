@@ -1,0 +1,42 @@
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+*~
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*_cookies.json
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+
+# Downloaded and temporary media
+downloads/
+*.mp4
+*.m4a
+*.mp3
+*.mov
+*.mkv
+*.webm
+*.part
+*.ytdl
+*.meta.json
